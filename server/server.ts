@@ -17,6 +17,10 @@ import {
 } from './database.js';
 import { validateAnswer } from './answerValidator.js';
 import {
+  ensureResponsesDir,
+  writeCompletedResponseFile,
+} from './responseFile.js';
+import {
   initAnalyticsStore,
   syncCompletedSurveyDataframe,
   getCompletedSurveyDataframe,
@@ -62,6 +66,7 @@ export interface ServerDeps {
   validateAnswer: typeof validateAnswer;
   saveSubmissionProgress: typeof saveSubmissionProgress;
   markSubmissionComplete: typeof markSubmissionComplete;
+  writeCompletedResponseFile: typeof writeCompletedResponseFile;
   syncCompletedSurveyDataframe: typeof syncCompletedSurveyDataframe;
   getSubmission: typeof getSubmission;
   getAllSubmissions: typeof getAllSubmissions;
@@ -78,6 +83,7 @@ const defaultDeps: ServerDeps = {
   validateAnswer,
   saveSubmissionProgress,
   markSubmissionComplete,
+  writeCompletedResponseFile,
   syncCompletedSurveyDataframe,
   getSubmission,
   getAllSubmissions,
@@ -141,7 +147,7 @@ export function createApp(deps: ServerDeps = defaultDeps): express.Express {
 
 // Create a new submission
 // Accepts optional `surveyVersion` to tag which survey data file this belongs to.
-app.post(`${API_BASE}/api/submissions`, (req: Request, res: Response): void => {
+app.post(`${API_BASE}/api/submissions`, async (req: Request, res: Response): Promise<void> => {
   try {
     const { submissionId, surveyVersion } = req.body;
     if (typeof submissionId !== 'string' || !/^[\w-]{1,128}$/.test(submissionId)) {
@@ -152,7 +158,9 @@ app.post(`${API_BASE}/api/submissions`, (req: Request, res: Response): void => {
       res.status(400).json({ error: 'surveyVersion must be a string' });
       return;
     }
-    deps.createSubmission(submissionId, surveyVersion ?? 'default');
+    // Awaited: a 200 must mean the row exists, so the client's next
+    // /api/answers call cannot race ahead of this insert.
+    await deps.createSubmission(submissionId, surveyVersion ?? 'default');
     res.json({ success: true, submissionId });
   } catch (error) {
     console.error('Error creating submission:', error);
@@ -161,7 +169,7 @@ app.post(`${API_BASE}/api/submissions`, (req: Request, res: Response): void => {
 });
 
 // Save individual answer
-app.post(`${API_BASE}/api/answers`, (req: Request, res: Response): void => {
+app.post(`${API_BASE}/api/answers`, async (req: Request, res: Response): Promise<void> => {
   try {
     const { submissionId, questionId, answer } = req.body;
 
@@ -180,7 +188,11 @@ app.post(`${API_BASE}/api/answers`, (req: Request, res: Response): void => {
       return;
     }
 
-    deps.saveResponse(submissionId, String(questionId), validation.sanitized);
+    // Awaited: saveResponse also stamps last_question_id/updated_at on the
+    // parent row. Responding before it settles lets concurrent writes land
+    // out of order (stale last_question_id) and lets a completion request
+    // read a submission whose final answers are not yet persisted.
+    await deps.saveResponse(submissionId, String(questionId), validation.sanitized);
     res.json({ success: true });
   } catch (error) {
     console.error('Error saving answer:', error);
@@ -189,7 +201,7 @@ app.post(`${API_BASE}/api/answers`, (req: Request, res: Response): void => {
 });
 
 // Save section-level progress (server-side; supplements localStorage)
-app.put(`${API_BASE}/api/submissions/:submissionId/progress`, (req: Request, res: Response): void => {
+app.put(`${API_BASE}/api/submissions/:submissionId/progress`, async (req: Request, res: Response): Promise<void> => {
   try {
     const { submissionId } = req.params;
     const { currentSectionIndex, lastQuestionId } = req.body;
@@ -197,7 +209,7 @@ app.put(`${API_BASE}/api/submissions/:submissionId/progress`, (req: Request, res
       res.status(400).json({ error: 'currentSectionIndex must be a number' });
       return;
     }
-    deps.saveSubmissionProgress(submissionId, currentSectionIndex, lastQuestionId);
+    await deps.saveSubmissionProgress(submissionId, currentSectionIndex, lastQuestionId);
     res.json({ success: true });
   } catch (error) {
     console.error('Error saving progress:', error);
@@ -205,13 +217,25 @@ app.put(`${API_BASE}/api/submissions/:submissionId/progress`, (req: Request, res
   }
 });
 
-// Submit (complete) survey
+// Submit (complete) survey.
+// Completion now writes one JSON file per submission into
+// static/responses/ (RESPONSES_DIR) instead of syncing straight to
+// MotherDuck; a separate transformer uploads those files later. The local
+// DB still holds in-progress answers for resume. Re-completing overwrites
+// the same file, so client retries are idempotent.
 app.post(`${API_BASE}/api/submissions/:submissionId/complete`, async (req: Request, res: Response): Promise<void> => {
   try {
     const { submissionId } = req.params;
     await deps.markSubmissionComplete(submissionId);
-    await deps.syncCompletedSurveyDataframe();
-    res.json({ success: true });
+
+    const submission = await deps.getSubmission(submissionId);
+    if (!submission) {
+      res.status(404).json({ error: 'Submission not found' });
+      return;
+    }
+
+    const written = await deps.writeCompletedResponseFile(submission);
+    res.json({ success: true, responseFile: written.fileName, responseCount: written.responseCount });
   } catch (error) {
     console.error('Error completing submission:', error);
     res.status(500).json({ error: 'Failed to complete submission' });
@@ -400,6 +424,9 @@ export async function startServer(): Promise<void> {
     await initSqliteDb();
   }
   await initAnalyticsStore();
+
+  const responsesDir = await ensureResponsesDir();
+  console.log(`[responses] Completed response files will be written to ${responsesDir}`);
 
   const startupRetention = await runDataRetentionSweep({
     incompletePurgeDays: INCOMPLETE_PURGE_DAYS,

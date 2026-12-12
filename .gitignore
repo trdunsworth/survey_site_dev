@@ -21,6 +21,12 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
+# Completed survey response files (respondent data written at runtime;
+# the folder itself is kept via static/responses/.gitkeep)
+static/responses/*.json
+static/responses/.*.tmp-*
+static/responses/processed/*.json
+
 # Database
 *.db
 server/survey_responses.db

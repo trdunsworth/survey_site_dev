@@ -1,0 +1,3 @@
+# Python dependencies for scripts/upload_responses_to_motherduck.py
+# Install with: pip install -r scripts/requirements.txt
+duckdb>=1.0

@@ -7,6 +7,8 @@
     "dev": "vite",
     "server": "tsx server/server.ts",
     "server:prod": "node server/dist/server.js",
+    "upload:responses": "tsx server/transformResponsesCLI.ts",
+    "upload:responses:prod": "node server/dist/transformResponsesCLI.js",
     "dev:all": "concurrently \"npm run dev\" \"npm run server\"",
     "build": "tsc && vite build",
     "build:static": "vite build --mode static",

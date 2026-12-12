@@ -1,0 +1,4 @@
+# Completed survey responses are written here as <submission_id>.json at runtime.
+# Files (*.json) are git-ignored — they are respondent data, not source.
+# NOTE: `npm run build:static` empties static/, so point RESPONSES_DIR
+# elsewhere in production if that build runs on the serving host.

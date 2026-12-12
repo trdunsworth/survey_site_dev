@@ -127,6 +127,49 @@ pm2 save
 pm2 startup
 ```
 
+### Uploading completed responses to MotherDuck (batch transformer)
+
+On completion the server writes one `<submission_id>.json` per survey into
+`RESPONSES_DIR` (default: `<repo>/static/responses`). Files **accumulate**
+there — nothing uploads immediately. A separate Python + DuckDB transformer
+(`scripts/upload_responses_to_motherduck.py`) uploads them to MotherDuck in
+batch, run manually or from cron. A TypeScript implementation with identical
+behaviour also exists (`server/transformResponses.ts`, `npm run upload:responses`);
+use one path per run, not both scheduled.
+
+```bash
+# One-time setup:
+python3 -m venv .venv
+.venv/bin/pip install -r scripts/requirements.txt
+
+# Validate pending files only (no DB writes, nothing moved):
+.venv/bin/python scripts/upload_responses_to_motherduck.py --dry-run
+
+# Upload now:
+.venv/bin/python scripts/upload_responses_to_motherduck.py
+```
+
+Requires `MOTHERDUCK_DB` and `MOTHERDUCK_TOKEN` (plus `RESPONSES_DIR` if
+not using the default). Behaviour:
+
+- Each upload is idempotent — rows for a `submission_id` are
+  deleted-then-reinserted in a transaction, so re-running after a crash
+  cannot duplicate data.
+- A file that fails validation/upload stays pending, is logged, and the
+  run exits non-zero; other files in the same run still upload.
+- Successfully uploaded files are moved to `<RESPONSES_DIR>/processed/`
+  (local audit trail; git-ignored). Re-completing a survey writes a fresh
+  pending file which the next run uploads over the old MotherDuck rows.
+- After loading, the wide dataframe table, KPI views and
+  `survey_questions` are refreshed in MotherDuck and an `elt_runs` audit
+  row is recorded.
+
+Example crontab entry (every 15 minutes — adjust schedule, paths, and log):
+
+```cron
+*/15 * * * * cd /var/www/nena-survey && flock -n /tmp/nena-survey-transform.lock env MOTHERDUCK_DB=nena_survey MOTHERDUCK_TOKEN=your_token_here RESPONSES_DIR=/var/www/nena-survey/static/responses /var/www/nena-survey/.venv/bin/python scripts/upload_responses_to_motherduck.py >> /var/log/nena-survey-upload.log 2>&1
+```
+
 ### Verify
 
 ```powershell

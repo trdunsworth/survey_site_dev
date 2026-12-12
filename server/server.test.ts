@@ -20,6 +20,11 @@ function createDeps(): MockedServerDeps {
     validateAnswer: vi.fn(() => ({ valid: true as const, sanitized: 'ok' })),
     saveSubmissionProgress: vi.fn(async () => undefined),
     markSubmissionComplete: vi.fn(async () => undefined),
+    writeCompletedResponseFile: vi.fn(async () => ({
+      filePath: '/tmp/responses/sub-123.json',
+      fileName: 'sub-123.json',
+      responseCount: 2,
+    })),
     syncCompletedSurveyDataframe: vi.fn(async () => ({
       extractedSubmissions: 0,
       loadedSubmissions: 0,
@@ -90,6 +95,78 @@ describe('server API routes', () => {
     expect(response.status).toBe(200);
     expect(response.body).toEqual({ success: true });
     expect(deps.saveResponse).toHaveBeenCalledWith('sub-123', '7', 'clean');
+  });
+
+  // Regression: handlers must await their async DB writes before responding.
+  // Fire-and-forget writes landed out of order (stale last_question_id in
+  // completion files) and let completion read not-yet-persisted answers.
+  it('waits for saveResponse to settle before responding', async () => {
+    const deps = createDeps();
+    let resolveSave!: () => void;
+    deps.saveResponse.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveSave = resolve; }),
+    );
+    const app = createApp(deps);
+
+    let settled = false;
+    const responsePromise = request(app)
+      .post('/api/answers')
+      .send({ submissionId: 'sub-123', questionId: '7', answer: 'x' })
+      .then((r) => { settled = true; return r; });
+
+    await vi.waitFor(() => expect(deps.saveResponse).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(settled).toBe(false);
+
+    resolveSave();
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+  });
+
+  it('waits for saveSubmissionProgress to settle before responding', async () => {
+    const deps = createDeps();
+    let resolveSave!: () => void;
+    deps.saveSubmissionProgress.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveSave = resolve; }),
+    );
+    const app = createApp(deps);
+
+    let settled = false;
+    const responsePromise = request(app)
+      .put('/api/submissions/sub-123/progress')
+      .send({ currentSectionIndex: 3, lastQuestionId: '9' })
+      .then((r) => { settled = true; return r; });
+
+    await vi.waitFor(() => expect(deps.saveSubmissionProgress).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(settled).toBe(false);
+
+    resolveSave();
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+  });
+
+  it('waits for createSubmission to settle before responding', async () => {
+    const deps = createDeps();
+    let resolveSave!: () => void;
+    deps.createSubmission.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveSave = resolve; }),
+    );
+    const app = createApp(deps);
+
+    let settled = false;
+    const responsePromise = request(app)
+      .post('/api/submissions')
+      .send({ submissionId: 'sub-123', surveyVersion: 'default' })
+      .then((r) => { settled = true; return r; });
+
+    await vi.waitFor(() => expect(deps.createSubmission).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(settled).toBe(false);
+
+    resolveSave();
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
   });
 
   it('returns invalid result for missing token body', async () => {
@@ -212,6 +289,48 @@ describe('server API routes', () => {
     expect(response.status).toBe(400);
     expect(response.body).toEqual({ error: 'currentSectionIndex must be a number' });
     expect(deps.saveSubmissionProgress).not.toHaveBeenCalled();
+  });
+
+  it('writes a response file on completion instead of syncing to MotherDuck', async () => {
+    const deps = createDeps();
+    deps.getSubmission.mockResolvedValueOnce({
+      submission_id: 'sub-123',
+      created_at: '2026-12-12T10:00:00.000Z',
+      completed: true,
+      completed_at: '2026-12-12T10:30:00.000Z',
+      survey_version: 'default',
+      current_section_index: 8,
+      last_question_id: '41',
+      updated_at: '2026-12-12T10:30:00.000Z',
+      answers: { '1': 'a', '2': 'b' },
+    });
+    const app = createApp(deps);
+
+    const response = await request(app).post('/api/submissions/sub-123/complete').send({});
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ success: true, responseFile: 'sub-123.json', responseCount: 2 });
+    expect(deps.markSubmissionComplete).toHaveBeenCalledWith('sub-123');
+    expect(deps.writeCompletedResponseFile).toHaveBeenCalledWith(
+      expect.objectContaining({ submission_id: 'sub-123', answers: { '1': 'a', '2': 'b' } }),
+    );
+    expect(deps.syncCompletedSurveyDataframe).not.toHaveBeenCalled();
+    expect(deps.markSubmissionComplete.mock.invocationCallOrder[0]).toBeLessThan(
+      deps.writeCompletedResponseFile.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('returns 404 and writes no response file when completing an unknown submission', async () => {
+    const deps = createDeps();
+    deps.getSubmission.mockResolvedValueOnce(null);
+    const app = createApp(deps);
+
+    const response = await request(app).post('/api/submissions/missing-sub/complete').send({});
+
+    expect(response.status).toBe(404);
+    expect(response.body).toEqual({ error: 'Submission not found' });
+    expect(deps.writeCompletedResponseFile).not.toHaveBeenCalled();
+    expect(deps.syncCompletedSurveyDataframe).not.toHaveBeenCalled();
   });
 
   it('returns 404 for unknown submissions', async () => {
