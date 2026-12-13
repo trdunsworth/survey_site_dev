@@ -1,16 +1,12 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import Question from './Question';
 import surveyData from '../data/survey_data.json';
-import type { SurveyData, Answers, AnswerValue, Question as QuestionType, ResumeContext } from '../types';
+import type { SurveyData, Answers, AnswerValue, Question as QuestionType } from '../types';
 import { useSubject, useObservable } from '../hooks/useObservable';
 import {
     createAutoSaveStream,
     createSubmission,
     completeSubmission,
-    loadSubmission,
-    consumeToken,
-    issueToken,
-    saveProgress,
     networkStatus$,
     OfflineSaveQueue,
     loadStaticStore,
@@ -24,8 +20,7 @@ import { createMotherDuckService, type SurveySubmission } from '../services/moth
  *
  * Add a new version by dropping a snapshot beside survey_data.json (named
  * survey_data_YYYYMMDD.json) and adding one line here. The key is what gets
- * persisted as `survey_version` on a submission and round-tripped through the
- * resume-token flow.
+ * persisted as `survey_version` on a submission.
  *
  * An unknown key falls back to 'default' (see activeSurveyData below), so
  * removing a version here is safe for any submission still carrying it.
@@ -54,28 +49,15 @@ const POSITIVE_NUMERIC_OTHER_QUESTION_IDS = new Set(['27', 27]);
  */
 const INCLUDE_QUESTIONS_IN_RECEIPT = true;
 
-// Helper to get URL parameter
-const getUrlParam = (name: string): string | null => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get(name);
-};
-
-const SurveyForm: React.FC<{ resumeContext?: ResumeContext; skipStoredResume?: boolean }> = ({ resumeContext, skipStoredResume = false }) => {
+const SurveyForm: React.FC = () => {
     const [currentSectionIndex, setCurrentSectionIndex] = useState<number>(0);
     const [answers, setAnswers] = useState<Answers>({});
     const [submissionId, setSubmissionId] = useState<string | null>(null);
     const [isSaving, setIsSaving] = useState<boolean>(false);
 const [showReceipt, setShowReceipt] = useState<boolean>(false);
-    const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
     const [isLoading, setIsLoading] = useState<boolean>(true);
-    const [showSaveCode, setShowSaveCode] = useState<boolean>(false);
-    const [saveCode, setSaveCode] = useState<string | null>(null);
-    const [saveCodeUrl, setSaveCodeUrl] = useState<string | null>(null);
-    const [isGeneratingCode, setIsGeneratingCode] = useState<boolean>(false);
     /** Key into SURVEY_VERSIONS — drives which survey data file is displayed. */
-    const [surveyVersion, setSurveyVersion] = useState<string>('default');
-    /** Set when a ?t= token is present but invalid/expired/consumed. */
-    const [tokenError, setTokenError] = useState<string | null>(null);
+    const [surveyVersion] = useState<string>('default');
 
     // RxJS Subject for answer changes
     const answerChange$ = useSubject<AnswerChange>();
@@ -122,175 +104,37 @@ const [showReceipt, setShowReceipt] = useState<boolean>(false);
         return dependencyAnswers.some((val) => question.showIf!.anyOf.includes(val));
     }, [answers]);
 
-    // Generate submission ID on mount or resume existing
+    // Start a fresh submission on mount. Save/resume is temporarily
+    // disabled: no stored submission or resume token is honoured, so
+    // leaving and returning always starts over. Answers are still written
+    // through the auto-save stream below because final submission (and the
+    // MotherDuck sync at completion) reads them back from that store.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     useEffect(() => {
-        // ── 0. resumeContext prop (pre-consumed token from SurveyLanding) ─────
-        // SurveyLanding already consumed the token and passes its context here,
-        // so we load the submission directly without consuming the token again.
-        if (resumeContext) {
-            const { targetSurveyVersion, targetSectionIndex, sourceSubmissionId } = resumeContext;
-            setIsLoading(true);
-            loadSubmission(sourceSubmissionId).subscribe({
-                next: (loadResult) => {
-                    if (loadResult.success && loadResult.data && !loadResult.data.completed) {
-                        setSubmissionId(sourceSubmissionId);
-                        setAnswers(loadResult.data.answers || {});
-                        setCurrentSectionIndex(targetSectionIndex);
-                        setSurveyVersion(targetSurveyVersion);
-                        localStorage.setItem('survey_submission_id', sourceSubmissionId);
-                        localStorage.setItem(
-                            `survey_section_${sourceSubmissionId}`,
-                            targetSectionIndex.toString()
-                        );
-                    } else {
-                        startNewSurvey();
-                    }
-                    setIsLoading(false);
-                },
-                error: () => { startNewSurvey(); setIsLoading(false); },
-            });
-            return;
-        }
+        const id = `survey_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+        setSubmissionId(id);
+        localStorage.setItem('survey_submission_id', id);
+        setIsLoading(false);
 
-        // ── 1. Token-based resume (?t=...) ────────────────────────────────────
-        // A ?t= token is issued by the server and carries routing context
-        // (target version + section). It is consumed on first use.
-        const tokenParam = getUrlParam('t');
-        if (tokenParam) {
-            setIsLoading(true);
-            consumeToken(tokenParam).subscribe({
-                next: (result) => {
-                    if (result.success && result.context) {
-                        const { targetSurveyVersion, targetSectionIndex, sourceSubmissionId } = result.context;
-                        loadSubmission(sourceSubmissionId).subscribe({
-                            next: (loadResult) => {
-                                if (loadResult.success && loadResult.data && !loadResult.data.completed) {
-                                    setSubmissionId(sourceSubmissionId);
-                                    setAnswers(loadResult.data.answers || {});
-                                    setCurrentSectionIndex(targetSectionIndex);
-                                    setSurveyVersion(targetSurveyVersion);
-                                    localStorage.setItem('survey_submission_id', sourceSubmissionId);
-                                    localStorage.setItem(
-                                        `survey_section_${sourceSubmissionId}`,
-                                        targetSectionIndex.toString()
-                                    );
-                                    console.log('Resumed via token:', sourceSubmissionId, targetSurveyVersion);
-                                } else {
-                                    startNewSurvey();
-                                }
-                                setIsLoading(false);
-                            },
-                            error: () => { startNewSurvey(); setIsLoading(false); },
-                        });
-                    } else {
-                        // Generic fallback — don't expose the specific failure reason in UI
-                        setTokenError(result.reason ?? 'invalid');
-                        startNewSurvey();
-                        setIsLoading(false);
-                    }
-                },
-                error: () => { setTokenError('error'); startNewSurvey(); setIsLoading(false); },
-            });
-            return; // Don't fall through to the ?id= / localStorage logic
-        }
-
-        // ── 2. LocalStorage fallback for in-progress sessions ─────────────────
-        // Check localStorage for existing ID
-        const storedId = localStorage.getItem('survey_submission_id');
-
-        if (storedId) {
-            if (skipStoredResume) {
-                startNewSurvey();
-                setIsLoading(false);
-                return;
-            }
-
-            // Resume from localStorage
-            console.log('Resuming survey from localStorage:', storedId);
-            setIsLoading(true);
-            
-            loadSubmission(storedId).subscribe({
-                next: (result) => {
-                    if (result.success && result.data && !result.data.completed) {
-                        setSubmissionId(storedId);
-                        setAnswers(result.data.answers || {});
-                        if (result.data.survey_version) {
-                            setSurveyVersion(result.data.survey_version);
-                        }
-                        // Prefer server-side section index (cross-device)
-                        const serverSection = result.data.current_section_index;
-                        const localSection  = localStorage.getItem(`survey_section_${storedId}`);
-                        const sectionToUse  = (serverSection > 0)
-                            ? serverSection
-                            : localSection ? parseInt(localSection, 10) : 0;
-                        setCurrentSectionIndex(sectionToUse);
-                        console.log('Successfully resumed survey from localStorage');
-                    } else {
-                        startNewSurvey();
-                    }
-                    setIsLoading(false);
-                },
-                error: () => {
-                    startNewSurvey();
-                    setIsLoading(false);
-                }
-            });
-        } else {
-            // Start new survey
-            startNewSurvey();
-            setIsLoading(false);
-        }
-        
-        function startNewSurvey() {
-            const id = `survey_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-            setSubmissionId(id);
-            localStorage.setItem('survey_submission_id', id);
-            
-            // Create submission in database using RxJS
-            createSubmission(id).subscribe({
-                next: (result) => {
-                    if (result.success) {
-                        console.log('Submission created successfully');
-                    } else {
-                        console.error('Failed to create submission:', result.error);
-                    }
-                },
-            });
-        }
-    }, []);
-    
-    // Save section progress to localStorage
-    useEffect(() => {
-        if (submissionId) {
-            localStorage.setItem(`survey_section_${submissionId}`, currentSectionIndex.toString());
-        }
-    }, [currentSectionIndex, submissionId]);
-
-    // Sync section progress to the server for cross-device resume support.
-    // Runs after every section change (debounced implicitly by the effect deps).
-    useEffect(() => {
-        if (submissionId) {
-            saveProgress(submissionId, currentSectionIndex).subscribe();
-        }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [currentSectionIndex, submissionId]);
-
-    // Set up auto-save stream with RxJS
-    useEffect(() => {
-        const autoSave$ = createAutoSaveStream(answerChange$);
-        
-        const subscription = autoSave$.subscribe({
+        // Create submission in database using RxJS
+        createSubmission(id).subscribe({
             next: (result) => {
                 if (result.success) {
-                    setSaveStatus('saved');
-                    setTimeout(() => setSaveStatus('idle'), 2000);
+                    console.log('Submission created successfully');
                 } else {
-                    setSaveStatus('error');
-                    setTimeout(() => setSaveStatus('idle'), 3000);
+                    console.error('Failed to create submission:', result.error);
                 }
             },
         });
+    }, []);
+
+    // Set up auto-save stream with RxJS. Answers are still persisted
+    // through this stream because final submission reads them back from
+    // the store; there is no longer any user-facing save/resume.
+    useEffect(() => {
+        const autoSave$ = createAutoSaveStream(answerChange$);
+
+        const subscription = autoSave$.subscribe();
 
         return () => subscription.unsubscribe();
     }, [answerChange$]);
@@ -327,11 +171,9 @@ const [showReceipt, setShowReceipt] = useState<boolean>(false);
             if (isOnline) {
                 // Online: send to auto-save stream
                 answerChange$.next(change);
-                setSaveStatus('saving');
             } else {
                 // Offline: add to queue
                 offlineQueue.add(change);
-                setSaveStatus('error');
             }
         }
     }, [submissionId, answerChange$, isOnline, offlineQueue]);
@@ -500,38 +342,6 @@ const [showReceipt, setShowReceipt] = useState<boolean>(false);
             .catch(err => console.warn('⚠️ MotherDuck sync failed (data safe in localStorage):', err));
     };
     
-    // Issue a one-time resume token and display it as a save code
-    const generateSaveCode = (): void => {
-        if (!submissionId || isGeneratingCode) return;
-        setIsGeneratingCode(true);
-        issueToken(submissionId, surveyVersion, currentSectionIndex).subscribe({
-            next: (result) => {
-                setIsGeneratingCode(false);
-                if (result.success && result.token) {
-                    setSaveCode(result.token);
-                    setSaveCodeUrl(
-                        `${window.location.origin}${window.location.pathname}?t=${result.token}`
-                    );
-                    setShowSaveCode(true);
-                } else {
-                    alert('Could not generate a save code. Please try again.');
-                }
-            },
-            error: () => {
-                setIsGeneratingCode(false);
-                alert('Could not generate a save code. Please check your connection.');
-            },
-        });
-    };
-
-    const copySaveCode = (): void => {
-        if (saveCode) navigator.clipboard.writeText(saveCode).catch(() => {});
-    };
-
-    const copySaveUrl = (): void => {
-        if (saveCodeUrl) navigator.clipboard.writeText(saveCodeUrl).catch(() => {});
-    };
-
     // Calculate progress
     const progress = Math.round(((currentSectionIndex + 1) / sections.length) * 100);
 
@@ -686,182 +496,14 @@ const [showReceipt, setShowReceipt] = useState<boolean>(false);
                             </button>
                         </div>
                         <p style={{ fontSize: '.78rem', color: '#666', marginTop: '1rem' }}>
-                            If you close this without saving, the copy is no longer recoverable from this browser
-                            unless you saved a resume code beforehand. For future submissions, use{' '}
-                            <em>Save &amp; Get Code</em> during the survey.
+                            If you close this without downloading or printing, the copy is no longer
+                            recoverable from this browser.
                         </p>
                     </div>
                 </div>
             )}
             <div className="progress-bar-container">
                 <div className="progress-bar" style={{ width: `${progress}%` }}></div>
-            </div>
-
-            {/* Token error banner — shown when a ?t= link was invalid/expired */}
-            {tokenError && (
-                <div style={{
-                    padding: '12px 16px',
-                    marginBottom: '12px',
-                    backgroundColor: '#f8d7da',
-                    borderRadius: '4px',
-                    border: '1px solid #f5c6cb',
-                    color: '#721c24',
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                }}>
-                    <span style={{ fontSize: '14px' }}>
-                        {tokenError === 'expired'
-                            ? '⚠️ This resume link has expired. A new survey has been started.'
-                            : '⚠️ This resume link is invalid or has already been used. A new survey has been started.'}
-                    </span>
-                    <button
-                        onClick={() => setTokenError(null)}
-                        style={{
-                            background: 'none', border: 'none', cursor: 'pointer',
-                            fontSize: '18px', color: '#721c24', padding: '0 4px', lineHeight: 1,
-                        }}
-                        aria-label="Dismiss"
-                    >
-                        ×
-                    </button>
-                </div>
-            )}
-
-            {/* Save-code banner — shown while no code is displayed yet */}
-            {submissionId && !showSaveCode && (
-                <div style={{
-                    padding: '12px',
-                    marginBottom: '12px',
-                    backgroundColor: '#e7f3ff',
-                    borderRadius: '4px',
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center'
-                }}>
-                    <span style={{ fontSize: '14px', color: '#004085' }}>
-                        💡 Want to finish this survey later?
-                    </span>
-                    <button
-                        onClick={generateSaveCode}
-                        disabled={isGeneratingCode}
-                        style={{
-                            padding: '6px 12px',
-                            fontSize: '13px',
-                            backgroundColor: '#0066cc',
-                            color: 'white',
-                            border: 'none',
-                            borderRadius: '3px',
-                            cursor: isGeneratingCode ? 'not-allowed' : 'pointer',
-                            opacity: isGeneratingCode ? 0.7 : 1,
-                            marginLeft: '10px',
-                        }}
-                    >
-                        {isGeneratingCode ? 'Generating…' : 'Save & Get Code'}
-                    </button>
-                </div>
-            )}
-
-            {/* Save-code display panel */}
-            {showSaveCode && saveCode && (
-                <div style={{
-                    padding: '16px',
-                    marginBottom: '12px',
-                    backgroundColor: '#d4edda',
-                    borderRadius: '4px',
-                    border: '1px solid #c3e6cb'
-                }}>
-                    <div style={{ marginBottom: '6px', fontWeight: 'bold', color: '#155724' }}>
-                        🔑 Your Save Code
-                    </div>
-                    <div style={{ marginBottom: '8px', fontSize: '12px', color: '#155724' }}>
-                        Copy and save this code. Enter it on the start page to resume your survey.
-                        This code expires in 7 days.
-                    </div>
-                    <div style={{
-                        padding: '8px 10px',
-                        backgroundColor: 'white',
-                        borderRadius: '3px',
-                        marginBottom: '8px',
-                        fontSize: '13px',
-                        wordBreak: 'break-all',
-                        fontFamily: 'monospace',
-                        border: '1px solid #c3e6cb',
-                        userSelect: 'all',
-                    }}>
-                        {saveCode}
-                    </div>
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
-                        <button
-                            onClick={copySaveCode}
-                            style={{
-                                padding: '6px 12px',
-                                fontSize: '13px',
-                                backgroundColor: '#28a745',
-                                color: 'white',
-                                border: 'none',
-                                borderRadius: '3px',
-                                cursor: 'pointer'
-                            }}
-                        >
-                            Copy Code
-                        </button>
-                        <button
-                            onClick={copySaveUrl}
-                            style={{
-                                padding: '6px 12px',
-                                fontSize: '13px',
-                                backgroundColor: '#17a2b8',
-                                color: 'white',
-                                border: 'none',
-                                borderRadius: '3px',
-                                cursor: 'pointer'
-                            }}
-                        >
-                            Copy Resume Link
-                        </button>
-                        <button
-                            onClick={() => setShowSaveCode(false)}
-                            style={{
-                                padding: '6px 12px',
-                                fontSize: '13px',
-                                backgroundColor: '#6c757d',
-                                color: 'white',
-                                border: 'none',
-                                borderRadius: '3px',
-                                cursor: 'pointer'
-                            }}
-                        >
-                            Close
-                        </button>
-                    </div>
-                    <div style={{
-                        fontSize: '12px',
-                        color: '#856404',
-                        backgroundColor: '#fff3cd',
-                        padding: '6px 8px',
-                        borderRadius: '3px',
-                        border: '1px solid #ffeeba'
-                    }}>
-                        ⚠️ This code can only be used once and expires in 7 days. Generate a new code each time you want to save.
-                    </div>
-                </div>
-            )}
-
-            {/* Network and save status indicator */}
-            <div style={{ 
-                padding: '8px 12px', 
-                marginBottom: '12px', 
-                borderRadius: '4px',
-                backgroundColor: !isOnline ? '#fff3cd' : saveStatus === 'saved' ? '#d4edda' : saveStatus === 'error' ? '#f8d7da' : saveStatus === 'saving' ? '#cfe2ff' : 'transparent',
-                color: !isOnline ? '#856404' : saveStatus === 'saved' ? '#155724' : saveStatus === 'error' ? '#721c24' : saveStatus === 'saving' ? '#084298' : 'inherit',
-                fontSize: '14px',
-                display: (!isOnline || saveStatus !== 'idle') ? 'block' : 'none'
-            }}>
-                {!isOnline ? '⚠️ Offline - Your answers will be saved when connection is restored' :
-                 saveStatus === 'saving' ? '💾 Saving...' :
-                 saveStatus === 'saved' ? '✓ Saved' :
-                 saveStatus === 'error' ? '⚠️ Save failed - retrying...' : ''}
             </div>
 
             <div className="section-header">
@@ -925,8 +567,7 @@ const [showReceipt, setShowReceipt] = useState<boolean>(false);
             </div>
 
             {/* Answer-copy option on the Closing section.
-                Independent of the "Save & Get Code" resume flow, which may not
-                survive the final output. Format (questions alongside answers)
+                Format (questions alongside answers)
                 is governed by INCLUDE_QUESTIONS_IN_RECEIPT above. */}
             {currentSectionIndex === sections.length - 1 && (
                 <div
